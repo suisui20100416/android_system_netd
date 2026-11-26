@@ -18,6 +18,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <string.h>
+#include <dirent.h>
 
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -232,6 +233,44 @@ int SoftapController::fwReloadSoftap(int argc, char *argv[])
     }
     else {
         ALOGD("Softap fwReload - Ok");
+
+        /*
+         * Leadcore LC1860 (lte26007): bcmdhd 的 wlan rfkill (phy0/brcmfmac-wifi)
+         * 驱动初始化后默认 blocked; init 的 on boot 写入时 SDIO probe 可能尚未
+         * 完成导致 unblock 落空. 这里在随后的 wpa_supplicant 启动前强制
+         * unblock 所有 type=wlan 的 rfkill, 否则 wpa_supplicant 的 wlan0 UP
+         * 返回 ERFKILL(132) 后 exit(255), WiFi 卡在 enabling.
+         */
+        DIR *dir = opendir("/sys/class/rfkill");
+        if (dir) {
+            struct dirent *de;
+            while ((de = readdir(dir)) != NULL) {
+                char type_path[128], state_path[128], type[16];
+                if (strncmp(de->d_name, "rfkill", 6) != 0)
+                    continue;
+                snprintf(type_path, sizeof(type_path),
+                         "/sys/class/rfkill/%s/type", de->d_name);
+                snprintf(state_path, sizeof(state_path),
+                         "/sys/class/rfkill/%s/state", de->d_name);
+                int tfd = open(type_path, O_RDONLY);
+                if (tfd < 0)
+                    continue;
+                int n = read(tfd, type, sizeof(type) - 1);
+                close(tfd);
+                if (n <= 0)
+                    continue;
+                type[n] = '\0';
+                if (strncmp(type, "wlan", 4) != 0)
+                    continue;
+                int sfd = open(state_path, O_WRONLY);
+                if (sfd >= 0) {
+                    if (write(sfd, "0", 1) == 1)
+                        ALOGD("rfkill unblock: %s", de->d_name);
+                    close(sfd);
+                }
+            }
+            closedir(dir);
+        }
     }
     return ResponseCode::SoftapStatusResult;
 }
